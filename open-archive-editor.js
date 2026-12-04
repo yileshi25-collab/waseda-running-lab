@@ -72,7 +72,7 @@ style.textContent=[
 ].join("\n");
 document.head.appendChild(style);
 const dlg=document.createElement("dialog");dlg.className="wsd-edit-modal";
-dlg.innerHTML='<div class="wsd-edit-sheet"><h3 id="wsdEditTitle"></h3><p class="wsd-edit-help">所有人可浏览；使用 Google 登录后可新增、修改、删除（可恢复）数据。历史版本会保留，请尽量附官方来源。</p><div id="wsdEditorLogin" hidden><p class="wsd-edit-help">请先使用 Google 登录，登录后所有用户均可参与编辑。</p><button type="button" class="wsd-open-btn" id="wsdEditorGoogle">使用 Google 登录后编辑</button></div><form id="wsdEditForm"><div id="wsdEditGrid" class="wsd-edit-grid"></div><p id="wsdEditStatus" class="wsd-edit-status" role="status"></p><div class="wsd-edit-actions"><button type="submit" class="wsd-open-btn">保存</button><button type="button" class="wsd-open-btn danger" id="wsdDelete">删除</button><button type="button" class="wsd-open-btn" id="wsdRestore">恢复</button><button type="button" class="wsd-open-btn" id="wsdClose">取消</button></div></form></div>';
+dlg.innerHTML='<div class="wsd-edit-sheet"><h3 id="wsdEditTitle"></h3><p class="wsd-edit-help">所有人可浏览；仅管理员可新增、修改、删除或恢复档案。历史版本会保留，请尽量附官方来源。</p><div id="wsdEditorLogin" hidden><p class="wsd-edit-help">管理员请先使用 Google 登录。</p><button type="button" class="wsd-open-btn" id="wsdEditorGoogle">使用 Google 登录后编辑</button></div><p id="wsdEditorAccess" class="wsd-edit-status" role="status"></p><form id="wsdEditForm"><div id="wsdEditGrid" class="wsd-edit-grid"></div><p id="wsdEditStatus" class="wsd-edit-status" role="status"></p><div class="wsd-edit-actions"><button type="submit" class="wsd-open-btn">保存</button><button type="button" class="wsd-open-btn danger" id="wsdDelete">删除</button><button type="button" class="wsd-open-btn" id="wsdRestore">恢复</button><button type="button" class="wsd-open-btn" id="wsdClose">取消</button></div></form></div>';
 document.body.appendChild(dlg);
 function fieldHtml([key,label,type,required,options],value){
 const mark=required?" required":"",valueStr=esc(value??"");
@@ -81,21 +81,40 @@ if(type==="textarea")return '<label class="full">'+esc(label)+'<textarea name="'
 return '<label'+(type==="url"?' class="full"':'')+'>'+esc(label)+'<input name="'+key+'" type="'+(type==="number"||type==="url"||type==="date"?type:"text")+'" value="'+valueStr+'" maxlength="500"'+(type==="number"?' min="0" step="1"':'')+mark+'></label>';
 }
 function merged(kind,key){const e=get(kind,key);return e?{...base(kind,key),...e.payload}:base(kind,key);}
-function open(kind,key="",defaults={}){
+async function open(kind,key="",defaults={}){
 if(!fields[kind])return;
-const signedIn=!!editorUser;
-active={kind,key};
+const entry={kind,key};
+active=entry;
 const obj=key?merged(kind,key):{};
 const values={...obj,...defaults};
 if(kind==="ekiden")values.legs_text=(obj.legs||[]).map(x=>[x.leg,x.name,x.km??"",x.time,x.rank??""].join(" | ")).join("\n");
 $("wsdEditTitle").textContent=(key?"修改／恢复 ":"新增 ")+names[kind];
 $("wsdEditGrid").innerHTML=fields[kind].map(row=>fieldHtml(row,values[row[0]])).join("");
-$("wsdEditorLogin").hidden=signedIn;
-$("wsdEditForm").hidden=!signedIn;
+$("wsdEditorLogin").hidden=true;
+$("wsdEditForm").hidden=true;
+const access=$("wsdEditorAccess");
+access.textContent="正在确认编辑权限…";
 $("wsdEditStatus").textContent=ready?"保存后页面将同步更新，历史版本可追溯。":"数据库尚未连接，请刷新重试。";
 $("wsdDelete").hidden=!key||!!get(kind,key)?.is_deleted;
 $("wsdRestore").hidden=!get(kind,key)?.is_deleted;
 dlg.showModal();
+await authReady;
+if(active!==entry||!dlg.open)return;
+const user=editorUser;
+if(!user||user.is_anonymous){
+  $("wsdEditorLogin").hidden=false;
+  access.textContent="";
+  return;
+}
+try{
+  const {data,error}=await db.rpc("wsd_is_community_admin");
+  if(active!==entry||!dlg.open)return;
+  const allowed=!error&&editorUser?.id===user.id&&data===true;
+  $("wsdEditForm").hidden=!allowed;
+  access.textContent=error?"暂时无法确认管理员权限，请重试。":allowed?"":"仅管理员可编辑历史档案。";
+}catch{
+  if(active===entry&&dlg.open)access.textContent="暂时无法确认管理员权限，请重试。";
+}
 }
 function parse(kind,form){
 const data=new FormData(form),out={};
@@ -133,8 +152,10 @@ const {data:identity,error:authError}=await db.auth.getUser();
 if(authError||!identity?.user)throw Error("请先使用 Google 登录");
 if(!ready)throw Error("协作数据库暂不可用");
 const present=get(kind,key);
-const q=present?db.from("wsd_open_archive_edits").update({payload,is_deleted:deleted}).eq("entity_type",kind).eq("record_key",key):db.from("wsd_open_archive_edits").insert({entity_type:kind,record_key:key,payload,is_deleted:deleted});
-const {error}=await q;if(error)throw error;
+const q=present?db.from("wsd_open_archive_edits").update({payload,is_deleted:deleted}).eq("entity_type",kind).eq("record_key",key):db.from("wsd_open_archive_edits").insert({entity_type:kind,record_key:key,payload:deleted?{}:payload,is_deleted:deleted});
+const {data,error}=await q.select("record_key");
+if(error&&error.code!=="42501")throw error;
+if(error||data?.length!==1)throw Error("你没有权限修改这条记录，或记录已变更。");
 await reload();
 }
 $("wsdEditorGoogle").onclick=async()=>{const {error}=await db.auth.signInWithOAuth({provider:"google",options:{redirectTo:location.origin+location.pathname+location.search+location.hash}});if(error)$("wsdEditStatus").textContent="登录失败："+error.message;};
